@@ -1,5 +1,6 @@
 import streamlit as st
-import sqlite3
+import psycopg
+from psycopg.rows import dict_row
 import hashlib
 import secrets
 import os
@@ -15,7 +16,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 APP_TITLE = "IT Personnel Scheduling and OT/ND Management"
-DB_PATH = os.environ.get("IT_SCHEDULER_DB", "it_scheduler.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 SECTION_DEFAULT = "IT SOLUTIONS AND DATA CENTER OPERATIONS"
 OT_CODE = 801
 ND_CODE = 803
@@ -25,76 +26,106 @@ st.set_page_config(page_title=APP_TITLE, page_icon="🗓️", layout="wide")
 
 
 # ---------------------------- Database and security ----------------------------
+class DBConnection:
+    """Small compatibility wrapper around psycopg 3 for this Streamlit app."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.connection.commit()
+            else:
+                self.connection.rollback()
+        finally:
+            self.connection.close()
+
+    def execute(self, query, params=None):
+        # Existing application queries use SQLite-style positional question marks.
+        return self.connection.execute(query.replace("?", "%s"), params or ())
+
+
 def db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    if not DATABASE_URL:
+        raise RuntimeError(
+            "DATABASE_URL is not configured. Add your Neon PostgreSQL connection string "
+            "to the Render environment variables before starting the application."
+        )
+    return DBConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10))
 
 
 def init_db():
     with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('admin','manager','staff')),
-            surname TEXT NOT NULL,
-            given_name TEXT NOT NULL,
-            personnel_no TEXT,
-            employee_type TEXT NOT NULL CHECK(employee_type IN ('Confi','RF','N/A')),
-            section TEXT NOT NULL DEFAULT '',
-            active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL,
-            must_change_password INTEGER NOT NULL DEFAULT 1,
-            totp_secret TEXT,
-            totp_enabled INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS schedules (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES users(id),
-            duty_date TEXT NOT NULL,
-            is_free INTEGER NOT NULL DEFAULT 0,
-            start_time TEXT,
-            end_time TEXT,
-            break_type TEXT NOT NULL DEFAULT 'None',
-            break_start TEXT,
-            break_end TEXT,
-            dws TEXT,
-            remarks TEXT,
-            modality TEXT NOT NULL DEFAULT 'Regular',
-            required_hours REAL NOT NULL DEFAULT 8,
-            is_holiday INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(user_id, duty_date)
-        );
-        CREATE TABLE IF NOT EXISTS user_recovery_codes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            code_hash TEXT NOT NULL,
-            used_at TEXT
-        );
-        CREATE TABLE IF NOT EXISTS claims (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL REFERENCES users(id),
-            claim_type TEXT NOT NULL CHECK(claim_type IN ('OT','ND')),
-            start_date TEXT NOT NULL,
-            end_date TEXT NOT NULL,
-            start_time TEXT NOT NULL,
-            end_time TEXT NOT NULL,
-            total_hours REAL NOT NULL,
-            reason TEXT NOT NULL,
-            type_code INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'Pending',
-            submitted_at TEXT NOT NULL,
-            reviewed_by INTEGER REFERENCES users(id),
-            review_note TEXT
-        );
-        """)
+        statements = [
+            """CREATE TABLE IF NOT EXISTS users (
+                id BIGSERIAL PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('admin','manager','staff')),
+                surname TEXT NOT NULL,
+                given_name TEXT NOT NULL,
+                personnel_no TEXT,
+                employee_type TEXT NOT NULL CHECK(employee_type IN ('Confi','RF','N/A')),
+                section TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                must_change_password INTEGER NOT NULL DEFAULT 1,
+                totp_secret TEXT,
+                totp_enabled INTEGER NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""",
+            """CREATE TABLE IF NOT EXISTS schedules (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id),
+                duty_date TEXT NOT NULL,
+                is_free INTEGER NOT NULL DEFAULT 0,
+                start_time TEXT,
+                end_time TEXT,
+                break_type TEXT NOT NULL DEFAULT 'None',
+                break_start TEXT,
+                break_end TEXT,
+                dws TEXT,
+                remarks TEXT,
+                modality TEXT NOT NULL DEFAULT 'Regular',
+                required_hours DOUBLE PRECISION NOT NULL DEFAULT 8,
+                is_holiday INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(user_id, duty_date)
+            )""",
+            """CREATE TABLE IF NOT EXISTS user_recovery_codes (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                code_hash TEXT NOT NULL,
+                used_at TEXT
+            )""",
+            """CREATE TABLE IF NOT EXISTS claims (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES users(id),
+                claim_type TEXT NOT NULL CHECK(claim_type IN ('OT','ND')),
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                total_hours DOUBLE PRECISION NOT NULL,
+                reason TEXT NOT NULL,
+                type_code INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Pending',
+                submitted_at TEXT NOT NULL,
+                reviewed_by BIGINT REFERENCES users(id),
+                review_note TEXT
+            )""",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS is_holiday INTEGER NOT NULL DEFAULT 0",
+        ]
+        for statement in statements:
+            con.execute(statement)
         defaults = {
             "modality": "Regular",
             "required_hours": "8",
@@ -103,18 +134,7 @@ def init_db():
             "nd_code": str(ND_CODE),
         }
         for k, v in defaults.items():
-            con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
-        # Backward-compatible migration for databases created by earlier versions.
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(schedules)").fetchall()}
-        if "is_holiday" not in columns:
-            con.execute("ALTER TABLE schedules ADD COLUMN is_holiday INTEGER NOT NULL DEFAULT 0")
-        user_columns = {row["name"] for row in con.execute("PRAGMA table_info(users)").fetchall()}
-        if "must_change_password" not in user_columns:
-            con.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 1")
-        if "totp_secret" not in user_columns:
-            con.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT")
-        if "totp_enabled" not in user_columns:
-            con.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0")
+            con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING", (k, v))
 
 
 def setting(key, default=""):
@@ -454,7 +474,11 @@ def otnd_export(start, end):
     return out.getvalue()
 
 
-init_db()
+try:
+    init_db()
+except Exception as exc:
+    st.error(f"Database initialization failed: {exc}")
+    st.stop()
 
 
 # ---------------------------- First-run administrator ----------------------------
@@ -674,7 +698,7 @@ if is_admin:
                                      new_given.strip(),personnel.strip(),assigned_type,new_section.strip(),int(active),
                                      datetime.now().isoformat()))
                     st.success(f"Created {role} account. Classification: {assigned_type}. Initial password: {INITIAL_TEMP_PASSWORD}. User must change it and enroll Google Authenticator at first login.")
-                except sqlite3.IntegrityError:
+                except psycopg.IntegrityError:
                     st.error("That username already exists.")
         users = employees(active_only=False)
         if users:
@@ -900,12 +924,12 @@ if is_admin:
         with db() as con:
             user_rows = con.execute("SELECT role,employee_type,active,COUNT(*) n FROM users GROUP BY role,employee_type,active").fetchall()
             schedule_total = con.execute("SELECT COUNT(*) n FROM schedules").fetchone()["n"]
-            pending_total = con.execute("SELECT COUNT(*) n FROM claims WHERE status='Pending'").fetchone()["n"]
-            approved_total = con.execute("SELECT COUNT(*) n FROM claims WHERE status='Approved'").fetchone()["n"]
+            active_total = con.execute("SELECT COUNT(*) n FROM users WHERE active=1").fetchone()["n"]
+            rf_total = con.execute("SELECT COUNT(*) n FROM users WHERE active=1 AND employee_type='RF'").fetchone()["n"]
         m1,m2,m3 = st.columns(3)
         m1.metric("Schedule entries (all dates)",schedule_total)
-        m2.metric("Pending claims",pending_total)
-        m3.metric("Approved claims",approved_total)
+        m2.metric("Active accounts",active_total)
+        m3.metric("Active Rank & File employees",rf_total)
         st.markdown("**Account distribution**")
         st.dataframe(pd.DataFrame([dict(r) for r in user_rows]),use_container_width=True,hide_index=True)
-        st.caption("For production deployment, place the SQLite database on persistent storage and use HTTPS, backups, and institution-approved access controls.")
+        st.caption("For production deployment, use HTTPS, Neon backups, secure credential handling, and institution-approved access controls.")
