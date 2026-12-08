@@ -3,3 +3,4 @@ pandas>=2.0
 openpyxl>=3.1
 pyotp>=2.9
 qrcode[pil]>=7.4
+psycopg[binary]>=3.2
