@@ -47,6 +47,11 @@ class DBConnection:
         # Existing application queries use SQLite-style positional question marks.
         return self.connection.execute(query.replace("?", "%s"), params or ())
 
+    def executemany(self, query, seq_of_params):
+        # psycopg 3 exposes executemany() on cursors, not on connections.
+        with self.connection.cursor() as cursor:
+            cursor.executemany(query.replace("?", "%s"), seq_of_params)
+
 
 def db():
     if not DATABASE_URL:
